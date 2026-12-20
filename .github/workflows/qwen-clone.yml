@@ -1,0 +1,811 @@
+name: Qwen Clone
+"on":
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/qwen-clone.yml']
+concurrency:
+  group: qwen-clone-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  JAVA_VERSION: '21'
+  NODE_VERSION: '22'
+  ANDROID_NDK_VERSION: '25.1.8937393'
+  ANDROID_CMAKE_VERSION: '3.22.1'
+  ANDROID_API_LEVEL: '26'
+  RUST_VERSION: '1.88.0'
+  MANUAL_DEPS_DIR: manual-deps
+
+jobs:
+  build:
+    name: Build Android artifacts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          ref: a3613c86176c555dce34e0274c997e3ffdc4ad3e
+          fetch-depth: 1
+          persist-credentials: false
+          submodules: false
+
+      - name: Apply Qwen STT patch 1
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/qwen.patch" <<'QWEN_END'
+          diff --git a/app/src/main/java/com/ai/assistance/operit/api/speech/QwenAsrProtocol.kt b/app/src/main/java/com/ai/assistance/operit/api/speech/QwenAsrProtocol.kt
+          new file mode 100644
+          --- /dev/null
+          +++ b/app/src/main/java/com/ai/assistance/operit/api/speech/QwenAsrProtocol.kt
+          @@ -0,0 +1,70 @@
+          +package com.ai.assistance.operit.api.speech
+          +
+          +import org.json.JSONObject
+          +import java.util.UUID
+          +
+          +/** One instance per recording. Call on a single serialized event loop. */
+          +internal class QwenAsrProtocol(workspace: String, region: String) {
+          +    val endpoint: String
+          +    private val id = UUID.randomUUID().toString().replace("-", "")
+          +    private val segments = sortedMapOf<Long, String>()
+          +    private var started = false
+          +    private var finishing = false
+          +    private var ended = false
+          +
+          +    init {
+          +        require(workspace.matches(Regex("[A-Za-z0-9][A-Za-z0-9-]{0,62}")) && !workspace.endsWith('-'))
+          +        require(region in setOf("cn-beijing", "ap-southeast-1", "eu-central-1"))
+          +        endpoint = "wss://$workspace.$region.maas.aliyuncs.com/api-ws/v1/inference"
+          +    }
+          +
+          +    private fun frame(action: String, payload: JSONObject) = JSONObject()
+          +        .put("header", JSONObject().put("task_id", id).put("action", action).put("streaming", "duplex"))
+          +        .put("payload", payload.put("input", JSONObject())).toString()
+          +
+          +    fun runTask() = frame("run-task", JSONObject()
+          +        .put("task_group", "audio").put("task", "asr").put("function", "recognition")
+          +        .put("model", "qwen-audio-3.1-asr-flash-streaming")
+          +        .put("parameters", JSONObject().put("format", "wav").put("sample_rate", 16000)))
+          +
+          +    fun finishTask(): String {
+          +        check(started && !finishing && !ended)
+          +        finishing = true
+          +        return frame("finish-task", JSONObject())
+          +    }
+          +
+          +    sealed class Event {
+          +        object Ready : Event()
+          +        object Failed : Event()
+          +        data class Text(val value: String, val complete: Boolean) : Event()
+          +    }
+          +
+          +    fun receive(json: String): Event? {
+          +        if (ended) return null
+          +        val root = JSONObject(json)
+          +        val header = root.getJSONObject("header")
+          +        if (header.optString("task_id") != id) return null
+          +        return when (header.getString("event")) {
+          +            "task-started" -> {
+          +                if (started) return null
+          +                started = true
+          +                Event.Ready
+          +            }
+          +            "result-generated" -> {
+          +                if (!started) return null
+          +                val sentence = root.optJSONObject("payload")?.optJSONObject("output")?.optJSONObject("sentence") ?: return null
+          +                val text = sentence.optString("text", "")
+          +                if (text.isBlank()) return null
+          +                val begin = sentence.getLong("begin_time")
+          +                if (segments.put(begin, text) == text) return null
+          +                Event.Text(segments.values.joinToString(""), false)
+          +            }
+          +            "task-finished" -> {
+          +                ended = true
+          +                Event.Text(segments.values.joinToString(""), true)
+          +            }
+          +            "task-failed" -> { ended = true; Event.Failed }
+          +            else -> null
+          +        }
+          +    }
+          +}
+          QWEN_END
+          git apply --check "$RUNNER_TEMP/qwen.patch"
+          git apply "$RUNNER_TEMP/qwen.patch"
+      - name: Apply Qwen STT patch 2
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/qwen.patch" <<'QWEN_END'
+          diff --git a/app/src/main/java/com/ai/assistance/operit/api/speech/QwenAsrStream.kt b/app/src/main/java/com/ai/assistance/operit/api/speech/QwenAsrStream.kt
+          new file mode 100644
+          --- /dev/null
+          +++ b/app/src/main/java/com/ai/assistance/operit/api/speech/QwenAsrStream.kt
+          @@ -0,0 +1,82 @@
+          +package com.ai.assistance.operit.api.speech
+          +
+          +import kotlinx.coroutines.CompletableDeferred
+          +import kotlinx.coroutines.channels.ReceiveChannel
+          +import kotlinx.coroutines.withTimeout
+          +import okhttp3.*
+          +import okio.ByteString.Companion.toByteString
+          +import java.io.IOException
+          +import java.util.concurrent.TimeUnit
+          +
+          +/** Caller supplies a bounded stream of 16 kHz mono PCM16LE WAV chunks, including the header once. */
+          +internal object QwenAsrStream {
+          +    private val client = OkHttpClient.Builder()
+          +        .followRedirects(false).followSslRedirects(false)
+          +        .pingInterval(15, TimeUnit.SECONDS).build()
+          +
+          +    suspend fun transcribe(workspace: String, region: String, key: String,
+          +        chunks: ReceiveChannel<ByteArray>, onPartial: (String) -> Unit): String {
+          +        require(key.isNotBlank())
+          +        val protocol = QwenAsrProtocol(workspace, region)
+          +        val request = Request.Builder().url(protocol.endpoint)
+          +            .header("Authorization", "Bearer ${key.trim()}").build()
+          +        val ready = CompletableDeferred<Unit>()
+          +        val result = CompletableDeferred<String>()
+          +        fun fail(message: String) {
+          +            val error = IOException(message)
+          +            ready.completeExceptionally(error)
+          +            result.completeExceptionally(error)
+          +        }
+          +        val socket = client.newWebSocket(request, object : WebSocketListener() {
+          +            override fun onOpen(webSocket: WebSocket, response: Response) {
+          +                if (!webSocket.send(protocol.runTask())) fail("千问任务发送失败")
+          +            }
+          +            override fun onMessage(webSocket: WebSocket, text: String) {
+          +                if (result.isCompleted) return
+          +                try {
+          +                    when (val event = synchronized(protocol) { protocol.receive(text) }) {
+          +                        QwenAsrProtocol.Event.Ready -> ready.complete(Unit)
+          +                        QwenAsrProtocol.Event.Failed -> fail("千问任务失败，请检查地域、模型权限和音频格式")
+          +                        is QwenAsrProtocol.Event.Text -> if (event.complete) {
+          +                            result.complete(event.value)
+          +                        } else onPartial(event.value)
+          +                        null -> Unit
+          +                    }
+          +                } catch (_: Exception) { fail("千问返回的识别事件无法处理") }
+          +            }
+          +            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+          +                fail("千问连接失败：${response?.code ?: "网络异常"}")
+          +            }
+          +            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+          +                fail("千问连接提前关闭：$code")
+          +                webSocket.close(1000, null)
+          +            }
+          +        })
+          +        try {
+          +            withTimeout(15000L) { ready.await() }
+          +            while (true) {
+          +                val bytes = kotlinx.coroutines.selects.select<ByteArray?> {
+          +                    result.onAwait { null }
+          +                    chunks.onReceiveCatching { it.getOrThrowIfFailed() }
+          +                } ?: break
+          +                if (bytes.isEmpty()) continue
+          +                if (socket.queueSize() + bytes.size > 160000L || !socket.send(bytes.toByteString()))
+          +                    throw IOException("千问音频上传中断或积压")
+          +            }
+          +            if (!result.isCompleted && !socket.send(synchronized(protocol) { protocol.finishTask() }))
+          +                throw IOException("千问结束请求失败")
+          +            val finalText = withTimeout(15000L) { result.await() }
+          +            socket.close(1000, null)
+          +            return finalText
+          +        } finally {
+          +            if (!result.isCompleted || result.isCancelled) socket.cancel()
+          +            ready.cancel()
+          +            result.cancel()
+          +        }
+          +    }
+          +
+          +    private fun kotlinx.coroutines.channels.ChannelResult<ByteArray>.getOrThrowIfFailed(): ByteArray? {
+          +        exceptionOrNull()?.let { throw it }
+          +        return getOrNull()
+          +    }
+          +}
+          QWEN_END
+          git apply --check "$RUNNER_TEMP/qwen.patch"
+          git apply "$RUNNER_TEMP/qwen.patch"
+      - name: Apply Qwen STT patch 3
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/qwen.patch" <<'QWEN_END'
+          diff --git a/app/src/main/java/com/ai/assistance/operit/api/speech/QwenMic.kt b/app/src/main/java/com/ai/assistance/operit/api/speech/QwenMic.kt
+          new file mode 100644
+          --- /dev/null
+          +++ b/app/src/main/java/com/ai/assistance/operit/api/speech/QwenMic.kt
+          @@ -0,0 +1,91 @@
+          +package com.ai.assistance.operit.api.speech
+          +
+          +import android.annotation.SuppressLint
+          +import android.media.AudioFormat
+          +import android.media.AudioRecord
+          +import java.io.IOException
+          +import java.nio.ByteBuffer
+          +import java.nio.ByteOrder
+          +import kotlinx.coroutines.*
+          +import kotlinx.coroutines.channels.Channel
+          +
+          +internal object QwenMic {
+          +    // Unknown-length WAV; acceptance by the streaming endpoint still needs testing.
+          +    private fun header(size: Int = -1) = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+          +        .put("RIFF".toByteArray()).putInt(if (size < 0) -1 else size + 36).put("WAVEfmt ".toByteArray())
+          +        .putInt(16).putShort(1).putShort(1).putInt(16000).putInt(32000)
+          +        .putShort(2).putShort(16).put("data".toByteArray()).putInt(size).array()
+          +
+          +    private fun encode(samples: ShortArray, n: Int, offset: Int = 0): ByteArray {
+          +        val bytes = ByteBuffer.allocate(n * 2).order(ByteOrder.LITTLE_ENDIAN)
+          +        bytes.asShortBuffer().put(samples, offset, n)
+          +        return bytes.array()
+          +    }
+          +
+          +    @SuppressLint("MissingPermission")
+          +    suspend fun listen(source: Int, workspace: String, region: String, key: String,
+          +        stop: Deferred<Unit>, input: FloatArray?, volume: (Float) -> Unit,
+          +        partial: (String) -> Unit): String = coroutineScope {
+          +        val audio = Channel<ByteArray>(50)
+          +        val capture = launch(Dispatchers.IO) {
+          +            try {
+          +                if (input != null) {
+          +                    require(input.isNotEmpty() && input.size <= (Int.MAX_VALUE - 36) / 2)
+          +                    audio.send(header(input.size * 2))
+          +                    for (i in input.indices step 1600) {
+          +                        if (stop.isCompleted) break
+          +                        val pcm = ShortArray(minOf(1600, input.size - i)) {
+          +                            (input[i + it].coerceIn(-1f, 1f) * 32767).toInt().toShort()
+          +                        }
+          +                        audio.send(encode(pcm, pcm.size))
+          +                        if (i + pcm.size < input.size) delay(100)
+          +                    }
+          +                    return@launch
+          +                }
+          +                val mono = AudioFormat.CHANNEL_IN_MONO
+          +                val format = AudioFormat.ENCODING_PCM_16BIT
+          +                val min = AudioRecord.getMinBufferSize(16000, mono, format)
+          +                check(min > 0)
+          +                val mic = AudioRecord(source, 16000, mono, format, maxOf(min * 2, 12800))
+          +                try {
+          +                    check(mic.state == AudioRecord.STATE_INITIALIZED)
+          +                    ensureActive()
+          +                    if (stop.isCompleted) return@launch
+          +                    mic.startRecording()
+          +                    check(mic.recordingState == AudioRecord.RECORDSTATE_RECORDING)
+          +                    audio.send(header())
+          +                    SpeechPrerollStore.consumePending()?.let { pcm ->
+          +                        for (i in pcm.indices step 1600) audio.send(encode(pcm, minOf(1600, pcm.size-i), i))
+          +                    }
+          +                    val buf = ShortArray(1600)
+          +                    var used = 0
+          +                    var level = 0f
+          +                    while (isActive && !stop.isCompleted) {
+          +                        val n = mic.read(buf, used, buf.size - used, AudioRecord.READ_NON_BLOCKING)
+          +                        if (n < 0) throw IOException("AudioRecord: $n")
+          +                        used += n
+          +                        if (used < buf.size) { delay(10); continue }
+          +                        SpeechPrerollStore.appendPcm(buf, used)
+          +                        var sum = 0.0
+          +                        for (s in buf) sum += s.toDouble() * s
+          +                        val rms = kotlin.math.sqrt(sum / used) / 32768.0
+          +                        val gain = (1 + kotlin.math.log10(rms + 1e-6) / 3).toFloat().coerceIn(0f, 1f)
+          +                        level += (gain - level) * 0.4f
+          +                        volume(level)
+          +                        if (!audio.trySend(encode(buf, used)).isSuccess) throw IOException("Audio queue full")
+          +                        used = 0
+          +                    }
+          +                    if (used > 0 && isActive) {
+          +                        SpeechPrerollStore.appendPcm(buf, used)
+          +                        audio.send(encode(buf, used))
+          +                    }
+          +                } finally {
+          +                    runCatching { mic.stop() }
+          +                    mic.release()
+          +                }
+          +            } finally { audio.close() }
+          +        }
+          +        try { QwenAsrStream.transcribe(workspace, region, key, audio, partial) }
+          +        finally { capture.cancelAndJoin(); audio.cancel() }
+          +    }
+          +}
+          QWEN_END
+          git apply --check "$RUNNER_TEMP/qwen.patch"
+          git apply "$RUNNER_TEMP/qwen.patch"
+      - name: Apply Qwen STT patch 4
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/qwen.patch" <<'QWEN_END'
+          diff --git a/app/src/main/java/com/ai/assistance/operit/api/speech/QwenSttProvider.kt b/app/src/main/java/com/ai/assistance/operit/api/speech/QwenSttProvider.kt
+          new file mode 100644
+          --- /dev/null
+          +++ b/app/src/main/java/com/ai/assistance/operit/api/speech/QwenSttProvider.kt
+          @@ -0,0 +1,129 @@
+          +package com.ai.assistance.operit.api.speech
+          +
+          +import android.Manifest
+          +import android.content.Context
+          +import android.content.pm.PackageManager
+          +import com.ai.assistance.operit.api.speech.SpeechService.RecognitionState as State
+          +import com.ai.assistance.operit.api.speech.SpeechService.RecognitionResult as ResultText
+          +import com.ai.assistance.operit.api.speech.SpeechService.RecognitionError as Failure
+          +import kotlinx.coroutines.*
+          +import kotlinx.coroutines.flow.*
+          +
+          +internal class QwenSttProvider(context: Context, private val workspace: String,
+          +    private val region: String, private val key: String) : SpeechService {
+          +    private val app = context.applicationContext
+          +    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+          +    private val lock = Any()
+          +    private val initialized = MutableStateFlow(false)
+          +    private val state = MutableStateFlow(State.UNINITIALIZED)
+          +    private val text = MutableStateFlow(ResultText(""))
+          +    private val failure = MutableStateFlow(Failure(0, ""))
+          +    private val volume = MutableStateFlow(0f)
+          +    override val isInitialized = initialized.asStateFlow()
+          +    override val recognitionStateFlow = state.asStateFlow()
+          +    override val recognitionResultFlow = text.asStateFlow()
+          +    override val recognitionErrorFlow = failure.asStateFlow()
+          +    override val volumeLevelFlow = volume.asStateFlow()
+          +    override val currentState get() = state.value
+          +    override val isRecognizing get() = currentState == State.RECOGNIZING
+          +    private class Session {
+          +        val stop = CompletableDeferred<Unit>()
+          +        lateinit var job: Job
+          +        @Volatile var success = false
+          +    }
+          +    private var active: Session? = null
+          +
+          +    private fun report(message: String) {
+          +        failure.value = Failure(-1, message)
+          +        state.value = State.ERROR
+          +    }
+          +    override suspend fun initialize(): Boolean = synchronized(lock) {
+          +        if (!scope.isActive) return false
+          +        if (initialized.value) return true
+          +        if (key.isBlank() || runCatching { QwenAsrProtocol(workspace, region) }.isFailure) {
+          +            report("请检查千问业务空间 ID、地域和 API Key")
+          +            return false
+          +        }
+          +        initialized.value = true
+          +        state.value = State.IDLE
+          +        true
+          +    }
+          +    override suspend fun startRecognition(languageCode: String, continuousMode: Boolean,
+          +        partialResults: Boolean, audioSource: Int): Boolean = begin(audioSource, partialResults, null) != null
+          +
+          +    private suspend fun begin(source: Int, partial: Boolean, input: FloatArray?): Session? {
+          +        if (!initialize()) return null
+          +        return synchronized(lock) {
+          +            if (active != null || !scope.isActive) return null
+          +            if (input == null && app.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+          +                report("请先授予麦克风权限")
+          +                return null
+          +            }
+          +            val s = Session()
+          +            active = s
+          +            text.value = ResultText("")
+          +            failure.value = Failure(0, "")
+          +            state.value = if (input == null) State.RECOGNIZING else State.PROCESSING
+          +            s.job = scope.launch(start = CoroutineStart.LAZY) {
+          +                var message: String? = null
+          +                var finalText: String? = null
+          +                try {
+          +                    finalText = QwenMic.listen(source, workspace, region, key, s.stop, input,
+          +                        { level -> synchronized(lock) { if (active === s) volume.value = level } },
+          +                        { value -> synchronized(lock) { if (partial && active === s) text.value = ResultText(value) } })
+          +                } catch (_: TimeoutCancellationException) {
+          +                    message = "千问连接或识别超时"
+          +                } catch (e: CancellationException) {
+          +                    throw e
+          +                } catch (e: Exception) {
+          +                    message = e.message?.takeIf { it.startsWith("千问") } ?: "千问识别失败，请检查麦克风和网络"
+          +                } finally {
+          +                    synchronized(lock) {
+          +                        if (active === s) {
+          +                            active = null
+          +                            volume.value = 0f
+          +                            val value = finalText
+          +                            if (value == null) report(message ?: "识别中断") else {
+          +                                s.success = true
+          +                                text.value = ResultText(value, true)
+          +                                state.value = State.IDLE
+          +                            }
+          +                        }
+          +                    }
+          +                }
+          +            }
+          +            s.job.start()
+          +            s
+          +        }
+          +    }
+          +    override suspend fun stopRecognition(): Boolean {
+          +        val s = synchronized(lock) {
+          +            val running = active ?: return false
+          +            state.value = State.PROCESSING
+          +            running.stop.complete(Unit)
+          +            running
+          +        }
+          +        s.job.join()
+          +        return s.success
+          +    }
+          +    private fun detach(close: Boolean): Job? = synchronized(lock) {
+          +        val job = active?.job
+          +        active = null
+          +        job?.cancel()
+          +        if (close) { initialized.value = false; scope.cancel() }
+          +        state.value = if (initialized.value) State.IDLE else State.UNINITIALIZED
+          +        text.value = ResultText("")
+          +        volume.value = 0f
+          +        job
+          +    }
+          +    override suspend fun cancelRecognition() { detach(false)?.join() }
+          +    override fun shutdown() { detach(true) }
+          +    override suspend fun getSupportedLanguages() = listOf("zh-CN", "en-US")
+          +    override suspend fun recognize(audioData: FloatArray) {
+          +        val s = begin(0, true, audioData) ?: return
+          +        try { s.job.join() } catch (e: CancellationException) {
+          +            synchronized(lock) { if (active === s) detach(false) }
+          +            throw e
+          +        }
+          +    }
+          +}
+          QWEN_END
+          git apply --check "$RUNNER_TEMP/qwen.patch"
+          git apply "$RUNNER_TEMP/qwen.patch"
+      - name: Apply Qwen STT patch 5
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/qwen.patch" <<'QWEN_END'
+          diff --git a/app/src/main/java/com/ai/assistance/operit/api/speech/SpeechServiceFactory.kt b/app/src/main/java/com/ai/assistance/operit/api/speech/SpeechServiceFactory.kt
+          --- a/app/src/main/java/com/ai/assistance/operit/api/speech/SpeechServiceFactory.kt
+          +++ b/app/src/main/java/com/ai/assistance/operit/api/speech/SpeechServiceFactory.kt
+          @@ -17,6 +17,7 @@
+                   SHERPA_NCNN,
+                   OPENAI_STT,
+                   DEEPGRAM_STT,
+          +        QWEN_STT,
+               }
+           
+               /**
+          @@ -43,6 +44,7 @@
+                   val effectiveType = when (selectedType) {
+                       SpeechServiceType.OPENAI_STT,
+                       SpeechServiceType.DEEPGRAM_STT,
+          +            SpeechServiceType.QWEN_STT,
+                       -> SpeechServiceType.SHERPA_NCNN
+                       else -> selectedType
+                   }
+          @@ -75,6 +77,8 @@
+                               )
+                           }
+                       }
+          +            SpeechServiceType.QWEN_STT -> QwenSttProvider(context, httpConfig.qwenWorkspace.trim(),
+          +                httpConfig.qwenRegion.trim(), httpConfig.qwenKey.trim())
+                       SpeechServiceType.DEEPGRAM_STT -> {
+                           runBlocking {
+                               DeepgramSttProvider(
+          QWEN_END
+          git apply --check "$RUNNER_TEMP/qwen.patch"
+          git apply "$RUNNER_TEMP/qwen.patch"
+      - name: Apply Qwen STT patch 6
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/qwen.patch" <<'QWEN_END'
+          diff --git a/app/src/main/java/com/ai/assistance/operit/data/preferences/SpeechServicesPreferences.kt b/app/src/main/java/com/ai/assistance/operit/data/preferences/SpeechServicesPreferences.kt
+          --- a/app/src/main/java/com/ai/assistance/operit/data/preferences/SpeechServicesPreferences.kt
+          +++ b/app/src/main/java/com/ai/assistance/operit/data/preferences/SpeechServicesPreferences.kt
+          @@ -58,6 +58,9 @@
+                   val endpointUrl: String,
+                   val apiKey: String,
+                   val modelName: String,
+          +        val qwenWorkspace: String = "",
+          +        val qwenRegion: String = "cn-beijing",
+          +        val qwenKey: String = "",
+               )
+           
+               companion object {
+          @@ -229,6 +232,7 @@
+                           SpeechServiceFactory.SpeechServiceType.OPENAI_STT -> {
+                               httpConfig?.let { prefs[STT_HTTP_CONFIG] = serializerJson.encodeToString(it) }
+                           }
+          +                SpeechServiceFactory.SpeechServiceType.QWEN_STT,
+                           SpeechServiceFactory.SpeechServiceType.DEEPGRAM_STT -> {
+                               httpConfig?.let { prefs[STT_HTTP_CONFIG] = serializerJson.encodeToString(it) }
+                           }
+          QWEN_END
+          git apply --check "$RUNNER_TEMP/qwen.patch"
+          git apply "$RUNNER_TEMP/qwen.patch"
+      - name: Apply Qwen STT patch 7
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/qwen.patch" <<'QWEN_END'
+          diff --git a/app/src/main/java/com/ai/assistance/operit/ui/features/settings/screens/SpeechServicesSettingsScreen.kt b/app/src/main/java/com/ai/assistance/operit/ui/features/settings/screens/SpeechServicesSettingsScreen.kt
+          --- a/app/src/main/java/com/ai/assistance/operit/ui/features/settings/screens/SpeechServicesSettingsScreen.kt
+          +++ b/app/src/main/java/com/ai/assistance/operit/ui/features/settings/screens/SpeechServicesSettingsScreen.kt
+          @@ -184,6 +184,9 @@
+           
+               var sttEndpointUrlInput by remember(sttHttpConfig) { mutableStateOf(sttHttpConfig.endpointUrl) }
+               var sttApiKeyInput by remember(sttHttpConfig) { mutableStateOf(sttHttpConfig.apiKey) }
+          +    var qwenWorkspace by remember(activeSttProfile.id, sttHttpConfig) { mutableStateOf(sttHttpConfig.qwenWorkspace) }
+          +    var qwenRegion by remember(activeSttProfile.id, sttHttpConfig) { mutableStateOf(sttHttpConfig.qwenRegion) }
+          +    var qwenKey by remember(activeSttProfile.id, sttHttpConfig) { mutableStateOf(sttHttpConfig.qwenKey) }
+               var sttModelNameInput by remember(sttHttpConfig) { mutableStateOf(sttHttpConfig.modelName) }
+           
+               // 同步 DataStore 的数据到 State
+          @@ -215,7 +218,10 @@
+                       sttServiceTypeInput != sttServiceType ||
+                       sttEndpointUrlInput != sttHttpConfig.endpointUrl ||
+                       sttApiKeyInput != sttHttpConfig.apiKey ||
+          -            sttModelNameInput != sttHttpConfig.modelName
+          +            sttModelNameInput != sttHttpConfig.modelName ||
+          +            qwenWorkspace != sttHttpConfig.qwenWorkspace ||
+          +            qwenRegion != sttHttpConfig.qwenRegion ||
+          +            qwenKey != sttHttpConfig.qwenKey
+           
+               LaunchedEffect(
+                   ttsServiceTypeInput,
+          @@ -239,6 +245,7 @@
+                   sttEndpointUrlInput,
+                   sttApiKeyInput,
+                   sttModelNameInput,
+          +        qwenWorkspace, qwenRegion, qwenKey,
+                   currentTtsProfileId,
+                   currentSttProfileId,
+               ) {
+          @@ -315,6 +322,9 @@
+                       endpointUrl = sttEndpointUrlInput,
+                       apiKey = sttApiKeyInput,
+                       modelName = sttModelNameInput,
+          +            qwenWorkspace = qwenWorkspace,
+          +            qwenRegion = qwenRegion,
+          +            qwenKey = qwenKey,
+                   )
+           
+                   try {
+          @@ -2129,6 +2139,7 @@
+                                               SpeechServiceFactory.SpeechServiceType.SHERPA_NCNN -> stringResource(R.string.speech_services_stt_type_sherpa)
+                                               SpeechServiceFactory.SpeechServiceType.OPENAI_STT -> stringResource(R.string.speech_services_stt_type_openai)
+                                               SpeechServiceFactory.SpeechServiceType.DEEPGRAM_STT -> stringResource(R.string.speech_services_stt_type_deepgram)
+          +                                    SpeechServiceFactory.SpeechServiceType.QWEN_STT -> stringResource(R.string.speech_services_stt_type_qwen)
+                                           },
+                                           onValueChange = {},
+                                           readOnly = true,
+          @@ -2150,6 +2161,7 @@
+                                                               SpeechServiceFactory.SpeechServiceType.SHERPA_NCNN -> stringResource(R.string.speech_services_stt_type_sherpa)
+                                                               SpeechServiceFactory.SpeechServiceType.OPENAI_STT -> stringResource(R.string.speech_services_stt_type_openai)
+                                                               SpeechServiceFactory.SpeechServiceType.DEEPGRAM_STT -> stringResource(R.string.speech_services_stt_type_deepgram)
+          +                                                    SpeechServiceFactory.SpeechServiceType.QWEN_STT -> stringResource(R.string.speech_services_stt_type_qwen)
+                                                           },
+                                                           fontWeight = if (sttServiceTypeInput == type) FontWeight.Medium else FontWeight.Normal
+                                                       ) 
+          @@ -2164,6 +2176,17 @@
+                                       }
+                                   }
+           
+          +                        if (sttServiceTypeInput == SpeechServiceFactory.SpeechServiceType.QWEN_STT) {
+          +                            Text("qwen-audio-3.1-asr-flash-streaming")
+          +                            Text("识别时音频会发送到阿里云，可能产生费用。唤醒词仍由本地处理。")
+          +                            OutlinedTextField(value = qwenWorkspace, onValueChange = { qwenWorkspace = it },
+          +                                label = { Text("业务空间 ID (Workspace ID)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+          +                            OutlinedTextField(value = qwenRegion, onValueChange = { qwenRegion = it },
+          +                                label = { Text("地域，例如 cn-beijing") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+          +                            OutlinedTextField(value = qwenKey, onValueChange = { qwenKey = it },
+          +                                visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+          +                                label = { Text("千问 API Key") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+          +                        }
+                                   AnimatedVisibility(visible = sttServiceTypeInput == SpeechServiceFactory.SpeechServiceType.OPENAI_STT) {
+                                       Column(modifier = Modifier.padding(top = 16.dp)) {
+                                           Text(
+          QWEN_END
+          git apply --check "$RUNNER_TEMP/qwen.patch"
+          git apply "$RUNNER_TEMP/qwen.patch"
+      - name: Apply Qwen STT patch 8
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/qwen.patch" <<'QWEN_END'
+          diff --git a/app/src/main/java/com/ai/assistance/operit/ui/features/toolbox/screens/speechtotext/SpeechToTextScreen.kt b/app/src/main/java/com/ai/assistance/operit/ui/features/toolbox/screens/speechtotext/SpeechToTextScreen.kt
+          --- a/app/src/main/java/com/ai/assistance/operit/ui/features/toolbox/screens/speechtotext/SpeechToTextScreen.kt
+          +++ b/app/src/main/java/com/ai/assistance/operit/ui/features/toolbox/screens/speechtotext/SpeechToTextScreen.kt
+          @@ -184,7 +184,7 @@
+                       try {
+                           // 对于Sherpa引擎，启用连续模式和部分结果
+                           val continuousMode = recognitionMode == SpeechServiceFactory.SpeechServiceType.SHERPA_NCNN
+          -                val partialResults = recognitionMode == SpeechServiceFactory.SpeechServiceType.SHERPA_NCNN
+          +                val partialResults = continuousMode || recognitionMode == SpeechServiceFactory.SpeechServiceType.QWEN_STT
+                           speechService.startRecognition(selectedLanguage, continuousMode, partialResults)
+                       } catch (e: Exception) {
+                           error = context.getString(R.string.start_recognition_error, e.message ?: "")
+          @@ -211,6 +211,8 @@
+                       SpeechServiceFactory.SpeechServiceType.OPENAI_STT ->
+                           SpeechServiceFactory.SpeechServiceType.DEEPGRAM_STT
+                       SpeechServiceFactory.SpeechServiceType.DEEPGRAM_STT ->
+          +                SpeechServiceFactory.SpeechServiceType.QWEN_STT
+          +            SpeechServiceFactory.SpeechServiceType.QWEN_STT ->
+                           SpeechServiceFactory.SpeechServiceType.SHERPA_NCNN
+                   }
+               }
+          @@ -221,6 +223,7 @@
+                       SpeechServiceFactory.SpeechServiceType.SHERPA_NCNN -> context.getString(R.string.sherpa_ncnn_best)
+                       SpeechServiceFactory.SpeechServiceType.OPENAI_STT -> context.getString(R.string.speech_services_stt_type_openai)
+                       SpeechServiceFactory.SpeechServiceType.DEEPGRAM_STT -> context.getString(R.string.speech_services_stt_type_deepgram)
+          +            SpeechServiceFactory.SpeechServiceType.QWEN_STT -> context.getString(R.string.speech_services_stt_type_qwen)
+                   }
+               }
+               
+          QWEN_END
+          git apply --check "$RUNNER_TEMP/qwen.patch"
+          git apply "$RUNNER_TEMP/qwen.patch"
+      - name: Apply Qwen STT patch 9
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/qwen.patch" <<'QWEN_END'
+          diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+          --- a/app/src/main/res/values/strings.xml
+          +++ b/app/src/main/res/values/strings.xml
+          @@ -8564,4 +8564,5 @@
+               <string name="thinking_config_placeholder_high_zh">例如：高</string>
+               <string name="thinking_config_write_path">写入路径</string>
+               <string name="thinking_config_placeholder_high">例如：high</string>
+          +    <string name="speech_services_stt_type_qwen">通义千问 3.1（实时识别）</string>
+           </resources>
+          QWEN_END
+          git apply --check "$RUNNER_TEMP/qwen.patch"
+          git apply "$RUNNER_TEMP/qwen.patch"
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+
+      - name: Initialize terminal submodule
+        shell: bash
+        run: |
+          set -euo pipefail
+          git submodule sync -- terminal
+          git submodule update --init --recursive --depth 1 terminal
+          git submodule status -- terminal
+
+      - name: Set up JDK
+        uses: actions/setup-java@03ad4de0992f5dab5e18fcb136590ce7c4a0ac95 # v5
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: gradle
+
+      - name: Set up Node.js
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@40fd30fb8d7440372e1316f5d1809ec01dcd3699 # v4
+        with:
+          packages: ''
+
+      - name: Install Android SDK, NDK and CMake
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-34" \
+            "platforms;android-36" \
+            "build-tools;34.0.0" \
+            "build-tools;35.0.0" \
+            "ndk;$ANDROID_NDK_VERSION" \
+            "cmake;$ANDROID_CMAKE_VERSION"
+
+      - name: Restore Android CMake source cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            **/.cxx/operit_deps/*-src
+          key: android-cmake-sources-${{ runner.os }}-${{ runner.arch }}-arm64-v8a-ndk-${{ env.ANDROID_NDK_VERSION }}-cmake-${{ env.ANDROID_CMAKE_VERSION }}-${{ hashFiles('cmake/**', '**/CMakeLists.txt', '**/*.cmake', '**/build.gradle.kts', 'gradle.properties') }}
+
+      - name: Restore Android dependency cache
+        id: cache-manual-deps
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ env.MANUAL_DEPS_DIR }}
+          key: android-full-deps-${{ runner.os }}-${{ hashFiles('ci/script/download_android_dependencies.sh', 'ci/script/prepare_android_dependencies.py') }}
+
+      - name: Restore generated STT asset cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: app/build/generated/stt-model-assets
+          key: stt-model-assets-${{ runner.os }}-${{ hashFiles('app/config/stt-model-assets.properties') }}
+
+      - name: Download Android dependencies
+        if: steps.cache-manual-deps.outputs.cache-hit != 'true'
+        run: bash ci/script/download_android_dependencies.sh full "$MANUAL_DEPS_DIR"
+
+      - name: Prepare Android dependencies
+        run: |
+          python3 ci/script/prepare_android_dependencies.py \
+            --profile full \
+            --archives "$MANUAL_DEPS_DIR" \
+            --repository "$GITHUB_WORKSPACE"
+
+      - name: Restore native ripgrep cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            tools/native_ripgrep/target
+          key: native-ripgrep-arm64-${{ runner.os }}-${{ runner.arch }}-ndk-${{ env.ANDROID_NDK_VERSION }}-api-${{ env.ANDROID_API_LEVEL }}-rust-${{ env.RUST_VERSION }}-${{ hashFiles('tools/native_ripgrep/Cargo.toml', 'tools/native_ripgrep/Cargo.lock', 'tools/native_ripgrep/**/*.rs', 'tools/native_ripgrep/build_native_ripgrep.ps1') }}
+
+      - name: Build native ripgrep
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android${ANDROID_API_LEVEL}-clang"
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup target add --toolchain "$RUST_VERSION" aarch64-linux-android
+          cargo "+$RUST_VERSION" build \
+            --manifest-path tools/native_ripgrep/Cargo.toml \
+            --release \
+            --target aarch64-linux-android \
+            --locked
+          install -Dm755 \
+            tools/native_ripgrep/target/aarch64-linux-android/release/liboperit_ripgrep.so \
+            app/src/main/jniLibs/arm64-v8a/liboperit_ripgrep.so
+          test -s app/src/main/jniLibs/arm64-v8a/liboperit_ripgrep.so
+
+      - name: Install JavaScript dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install -g pnpm@10.34.5
+          npm ci --no-audit --no-fund
+          npm --prefix web-chat ci --no-audit --no-fund
+          npm --prefix annual-report ci --no-audit --no-fund
+
+      - name: Build WebChat assets
+        run: |
+          npm run build:webchat
+
+      - name: Build annual report assets
+        run: |
+          npm run build:annualreport
+
+      - name: Build bundled ToolPkg packages
+        run: |
+          npm run build:examples:github
+          python3 tools/example_packages/sync_example_packages.py --no-hot-reload
+
+      - name: Configure Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+
+      - name: Build Qwen Clone APK
+        shell: bash
+        run: |
+          chmod +x ./gradlew
+          ./gradlew :app:assembleClone --stacktrace --no-daemon
+      - name: Upload Android reports
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: qwen-clone-reports-${{ github.run_number }}
+          path: |
+            app/build/reports/**
+            build/reports/**
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload successful Android outputs
+        if: success()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: qwen-clone-${{ github.run_number }}
+          path: |
+            app/build/outputs/apk/**/*.apk
+            app/build/outputs/bundle/**/*.aab
+          if-no-files-found: error
+          retention-days: 14
